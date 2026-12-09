@@ -8,7 +8,8 @@ both your main and Downshift profiles within the same provider.
 
 **Experimental. Requires BB 0.51.0 or newer; no patch or companion build.**
 Downshift runs on stock BB through BB's message dispatch hook. On older BB the
-switch stays unavailable and setup says to update BB.
+control opens its unavailable status instead of switching; a model selection can
+still be saved.
 
 ## Screenshots
 
@@ -88,6 +89,19 @@ Click, tap or swipe it; Space, Enter and arrow keys work from the keyboard.
 OFF follows the selected BB theme; ON has an orange track. The removable warm
 tint follows that same theme. Cached last-confirmed ON stays visibly unconfirmed
 until the server responds. Warnings expose details when needed. All text is English.
+
+If the controller reports that switching is unavailable, either control opens
+its status. **Clear saved appearance** removes an unconfirmed orange tint from
+this browser, including after a reload. It sends no model-switch command and is
+not an OFF receipt. Confirmed ON and profile restoration cannot be dismissed this
+way.
+
+A compact switch is available in the header and in the sidebar footer. Turn off
+**Show the switch in the page header** in Downshift settings to keep only the
+sidebar control; state and the warm tint remain shared. Model selections can be
+saved on BB older than 0.51.0, but switching there stays unavailable. Unsaved
+setup from either older setup surface migrates to the shared draft without
+deleting the old local data.
 
 There is no quota percentage widget. Quota is read internally for automatic
 activation; an independent quota display can be installed separately.
@@ -189,3 +203,17 @@ fake host and scripted queues; they make no real model calls.
 MIT. The turtle branding and rabbit/turtle control silhouettes use Material
 Design Icons under Apache-2.0. Artwork,
 provenance and licenses are in `assets/`.
+
+### Manual OFF and storage recovery
+
+Manual OFF restores the original profiles even if its automatic-suppression
+record cannot be saved. Automatic activation then stays paused across reloads.
+A missing, damaged or mismatched manual-mode checkpoint also pauses it; quota
+recovery or a storage repair alone never re-enables Downshift. When ready, turn
+Downshift on manually. A successful manual switch and checkpoint save restore
+normal automatic behavior.
+
+If automatic suppression cannot be saved and no durable pause can be confirmed,
+the RPC reports a refusal even though the current mode is off. Retry manual OFF
+after repairing storage before reloading. A failed request is not a confirmed
+durable pause; no temporary ON is used to manufacture a generation change.
