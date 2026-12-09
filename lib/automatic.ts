@@ -31,7 +31,7 @@ export interface AutomaticPorts {
 }
 export type AutomaticView = {status: 'waiting' | 'stale' | 'enabled' | 'suppressed' | 'error'; message: string};
 
-/** The source observer never writes thread options; native execution owns the switch. */
+/** The source observer never writes thread options; the Downshift controller owns the switch. */
 export class AutomaticDownshift {
   view: AutomaticView;
   private record: AutomaticRecord | null = null;
@@ -55,7 +55,7 @@ export class AutomaticDownshift {
   acknowledgeManualMode(mode:ModeState):Promise<void>{
     return this.serialize(async()=>{
       if(this.disposed)return;
-      if(!mode.available||mode.error)throw Error('Native manual mode is not confirmed');
+      if(!mode.available||mode.error)throw Error('Manual mode is not confirmed');
       const checkpoint=this.ports.manualCheckpoint;
       if(checkpoint)await checkpoint.save({version:1,policyId:checkpoint.policyId,generation:mode.generation});
       if(this.disposed)return;
@@ -165,7 +165,7 @@ export class AutomaticDownshift {
         }
         if (Object.keys(consumed).length > 128) throw Error('Automatic history requires review');
         const mode = await this.ports.mode(); if (this.disposed) return;
-        if (!mode.available || mode.error) {this.view = {status: 'error', message: 'Auto waits for a healthy native Downshift controller.'}; return;}
+        if (!mode.available || mode.error) {this.view = {status: 'error', message: 'Auto waits for a healthy Downshift controller.'}; return;}
         if(!await this.manualStateConfirmed(mode))return;
         if (this.record!.holdForFreshQuota) {
           const next: AutomaticRecord = {version: 2, consumed: {...consumed, ...this.suppression(valid)}, pending: null, holdForFreshQuota: false};

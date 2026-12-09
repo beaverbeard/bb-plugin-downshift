@@ -96,6 +96,7 @@ function DownshiftDetails({view,ids}:{view:DownshiftView;ids?:{profile:string;st
   {state?.conflicts.map((item,index)=><p key={`conflict-${item.threadId}-${index}`} role="alert">{item.reason}</p>)}
   <p>Change models on the Downshift page in Plugins.</p>
   {!unavailable&&<p>Original settings are preserved. Turn Downshift off to change them.</p>}
+  <p>Turn Downshift off before removing the plugin; otherwise threads stay on the Downshift model.</p>
   {state?.automatic&&<p role="status">{state.automatic.message}</p>}
   <p className="bb-downshift-note">A smaller model can reduce quota use; shared subscription limits still apply.</p>
  </>;

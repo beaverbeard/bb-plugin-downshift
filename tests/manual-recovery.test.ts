@@ -2,9 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createFakePluginHost} from '@get-bb/plugin-sdk/testing';
 import plugin from '../server';
-import {nativeProtocol,requiredSemantics} from '../lib/native-contract';
-import {unavailableDownshift,type DownshiftState} from '../lib/state';
-import {policyId} from '../lib/policy-id';
+import {switchKey} from '../lib/journal';
+import type {DownshiftState} from '../lib/state';
 import type {Configuration} from '../lib/configuration';
 
 const selected:Configuration={version:1,providerId:'review-provider',primaryModel:'main-model',profile:{model:'small-model',reasoningLevel:'default',serviceTier:'default'},autoEnabled:true};
@@ -13,25 +12,20 @@ const usage=(usedPercent=97)=>({status:'ok',accountKey:'issuer:review-fixture',w
 async function until(condition:()=>boolean){for(let i=0;i<1000&&!condition();i++)await new Promise<void>(r=>setImmediate(r));assert(condition(),'expected asynchronous milestone');}
 async function fixture(){
  let quota:unknown=usage(),fail:'none'|'suppression'|'checkpoint'='none';
- let state={...unavailableDownshift(),available:true,error:null,profile:selected.profile};
- const calls:{enabled:boolean;expectedGeneration:number;requestId:string}[]=[],operations=new Map<string,boolean>();
- const capability={describe:()=>({protocol:nativeProtocol,semantics:requiredSemantics}),register:()=>({status:()=>state,set:(input:typeof calls[number])=>{
-  if(operations.has(input.requestId)){assert.equal(operations.get(input.requestId),input.enabled);return state;}
-  assert.equal(input.expectedGeneration,state.generation);calls.push(input);operations.set(input.requestId,input.enabled);
-  if(input.enabled!==state.enabled)state={...state,enabled:input.enabled,phase:input.enabled?'on':'off',generation:state.generation+1};
-  return state;
- },subscribe:()=>()=>{},release:()=>{}})};
+ // Every switch write appends one result to the journal; record them as the switch calls.
+ const calls:{enabled:boolean;generation:number}[]=[];
  let host=createFakePluginHost({pluginId:'downshift',sdk:{providers:{list:async()=>[{id:selected.providerId,displayName:'Review Provider',available:true,maintenance:{usage:true}}],models:async()=>({models:[model('main-model'),model('small-model')],modelLoadError:null})},system:{config:async()=>({primaryHostId:'review-host'}),usageLimits:async()=>({[selected.providerId]:quota})}}});
  const install=async(bb:typeof host.bb)=>{
   const set=bb.storage.kv.set;
-  Object.assign(bb,{experimental_executionPolicies:capability,storage:{...bb.storage,kv:{...bb.storage.kv,set:async(key:string,value:unknown)=>{
+  Object.assign(bb,{storage:{...bb.storage,kv:{...bb.storage.kv,set:async(key:string,value:unknown)=>{
    if(fail==='suppression'&&key==='automatic-v2:review-provider'||fail==='checkpoint'&&key.startsWith('automatic-manual-v1:'))throw Error('test storage failure');
-   return set(key,value);
+   await set(key,value);
+   if(key===switchKey){const {enabled,generation}=value as {enabled:boolean;generation:number};calls.push({enabled,generation});}
   }}}});
   await plugin(bb);
  };
  await host.bb.storage.kv.set('configuration-v1',selected);await install(host.bb);
- return {get host(){return host;},get state(){return state;},calls,setFailure:(value:typeof fail)=>{fail=value;},setUsage:(value:unknown)=>{quota=value;},reload:async()=>{host=await host.harness.lifecycle.reload(install);},manual:async(enabled:boolean)=>{const current=await host.harness.behavior.callRpc('economy_state',null) as DownshiftState;return host.harness.behavior.callRpc('economy_set',{enabled,expectedGeneration:current.generation,configurationId:current.configurationId!,requestId:crypto.randomUUID()}) as Promise<DownshiftState>;},read:()=>host.harness.behavior.callRpc('economy_state',null) as Promise<DownshiftState>,offKey:`automatic-manual-v1:${policyId(selected)}`};
+ return {get host(){return host;},generation:async()=>(await host.bb.storage.kv.get<{generation:number}>(switchKey))?.generation??0,calls,setFailure:(value:typeof fail)=>{fail=value;},setUsage:(value:unknown)=>{quota=value;},reload:async()=>{host=await host.harness.lifecycle.reload(install);},manual:async(enabled:boolean)=>{const current=await host.harness.behavior.callRpc('economy_state',null) as DownshiftState;return host.harness.behavior.callRpc('economy_set',{enabled,expectedGeneration:current.generation,configurationId:current.configurationId!,requestId:crypto.randomUUID()}) as Promise<DownshiftState>;},read:()=>host.harness.behavior.callRpc('economy_state',null) as Promise<DownshiftState>,offKey:'automatic-manual-v1:journal-v1'};
 }
 const cycle=async(f:Awaited<ReturnType<typeof fixture>>)=>{const before=f.host.harness.realtimeSignals.length,service=f.host.harness.behavior.runService('quota');try{await until(()=>f.host.harness.realtimeSignals.length>before);}finally{service.controller.abort();await service.done;}};
 
@@ -55,25 +49,30 @@ test('failed manual checkpoint save leaves a durable generation mismatch that ca
  finally{await f.host.harness.lifecycle.dispose();}
 });
 
-test('a no-op OFF cannot claim a durable pause when suppression storage failed; a confirmed retry protects reload',async()=>{
+// Unlike a native policy, the journal records every OFF as a new generation, so a no-op OFF
+// leaves a generation the checkpoint does not match: that mismatch is itself the durable pause.
+test('a no-op OFF after a suppression write failure still keeps auto paused through reload; a confirmed retry suppresses',async()=>{
  const f=await fixture();
  try{
-  f.setFailure('suppression');await assert.rejects(f.manual(false),/pause could not be saved or confirmed/);assert.equal(f.state.generation,0);assert.equal(f.state.enabled,false);
-  f.setFailure('none');await f.manual(false);assert.equal(f.state.generation,0);await cycle(f);await f.reload();await cycle(f);
-  assert.equal((await f.read()).enabled,false);assert.deepEqual(f.calls.map(x=>x.enabled),[false,false]);
+  f.setFailure('suppression');const off=await f.manual(false);assert.equal(off.enabled,false);assert.equal(await f.generation(),1);
+  f.setFailure('none');await f.reload();await cycle(f);
+  assert.equal((await f.read()).enabled,false);assert.equal((await f.read()).automatic?.status,'error');
+  await f.manual(false);await f.reload();await cycle(f);
+  assert.equal((await f.read()).enabled,false);assert.equal((await f.read()).automatic?.status,'suppressed');
+  assert.deepEqual(f.calls.map(x=>x.enabled),[false,false]);
  }finally{await f.host.harness.lifecycle.dispose();}
 });
 
-for(const bad of ['missing','invalid','different-generation','different-policy'] as const)test(`unreconciled native OFF blocks auto when checkpoint is ${bad}`,async()=>{
+for(const bad of ['missing','invalid','different-generation','different-policy'] as const)test(`unreconciled manual OFF blocks auto when checkpoint is ${bad}`,async()=>{
  const f=await fixture();
  try{
   await f.manual(true);await cycle(f);await f.manual(false);
   if(bad==='missing')await f.host.bb.storage.kv.delete(f.offKey);
-  else await f.host.bb.storage.kv.set(f.offKey,bad==='invalid'?{version:99}:{version:1,policyId:bad==='different-policy'?'different':policyId(selected),generation:bad==='different-generation'?1:2});
+  else await f.host.bb.storage.kv.set(f.offKey,bad==='invalid'?{version:99}:{version:1,policyId:bad==='different-policy'?'different':'journal-v1',generation:bad==='different-generation'?1:2});
   await f.reload();await cycle(f);assert.equal((await f.read()).enabled,false);assert.equal((await f.read()).automatic?.status,'error');assert.equal(f.calls.length,2);
  }finally{await f.host.harness.lifecycle.dispose();}
 });
 
-test('fresh native generation zero remains eligible for automatic activation',async()=>{
+test('fresh journal generation zero remains eligible for automatic activation',async()=>{
  const f=await fixture();try{await cycle(f);assert.equal((await f.read()).enabled,true);assert.deepEqual(f.calls.map(x=>x.enabled),[true]);}finally{await f.host.harness.lifecycle.dispose();}
 });
