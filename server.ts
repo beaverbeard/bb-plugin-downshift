@@ -10,6 +10,7 @@ import {downshiftStateSchema, downshiftSetSchema, unavailableDownshift, type Dow
 import {catalogSchema,configurationSchema,checkSelection,type Catalog,type Configuration} from './lib/configuration';
 import {configurationId} from './lib/policy-id';
 
+const manualCheckpointId='journal-v1';
 const setupSchema=z.object({executionSupported:z.boolean(),configuration:configurationSchema.nullable()});
 export const rpcContract=defineRpcContract({
  economy_state:{input:z.null(),output:downshiftStateSchema},
@@ -20,6 +21,8 @@ export const rpcContract=defineRpcContract({
 });
 
 export default async function plugin(bb:BbPluginApi){
+ // Read by the app; BB renders the toggle on the plugin's settings page.
+ bb.settings.define({showHeaderSwitch:{type:'boolean',label:'Show the switch in the page header',description:'Off hides the header switch only. Downshift keeps working, and the app-wide tint still shows while it is on.',default:true}});
  const absent=missingStockApis(bb),unsupported=absent.length?unsupportedMessage(absent):null;
  let configuration:Configuration|null=null,journal:Journal|null=null;
  let controller:StockController|null=null,unsubscribe=()=>{},automatic:AutomaticDownshift|null=null;
@@ -60,6 +63,8 @@ export default async function plugin(bb:BbPluginApi){
    automatic=new AutomaticDownshift({
     load:async()=>(await bb.storage.kv.get<AutomaticRecord>(`automatic-v2:${config.providerId}`))??(await bb.storage.kv.get<unknown>(`automatic-v1:${config.providerId}`))??null,
     save:value=>bb.storage.kv.set(`automatic-v2:${config.providerId}`,value),
+    // The journal's switch generation is global across selections, so the checkpoint has one fixed key.
+    manualCheckpoint:{policyId:manualCheckpointId,load:()=>bb.storage.kv.get<unknown>(`automatic-manual-v1:${manualCheckpointId}`),save:value=>bb.storage.kv.set(`automatic-manual-v1:${manualCheckpointId}`,value)},
     mode:status,set:input=>{if(disposed||reconfiguring||manualOffPending>0||!quotaSignal||quotaSignal.aborted||configuration!==config)throw Error('Configuration changed');return set(input);},
     providerId:config.providerId,primaryModel:config.primaryModel,policyId:configurationId(config),
     confirm:async()=>{if(!quotaSignal||disposed||reconfiguring||configuration!==config)return null;const read=await readNativeQuota(bb.sdk,config,AbortSignal.any([quotaSignal,readingAbort.signal,AbortSignal.timeout(12_000)]));return read.quota;},
@@ -100,7 +105,8 @@ export default async function plugin(bb:BbPluginApi){
   economy_configuration:()=>({executionSupported:supported,configuration}),
   economy_catalog:input=>catalog(input.providerId),
   economy_configure:async input=>{
-   if(!supported||disposed)throw new experimental_PluginRpcRefusal({code:'conflict',message:unsupported??configurationError});
+   // A selection is plain data: persist it even when switching is unavailable so it survives reloads and applies once it is.
+   if(disposed)throw new experimental_PluginRpcRefusal({code:'conflict',message:'Downshift was unloaded.'});
    input=configurationSchema.parse(input);
    checkSelection(input,await catalog(input.providerId));
    return serialize(async()=>{
@@ -112,8 +118,8 @@ export default async function plugin(bb:BbPluginApi){
      await bb.storage.kv.set('configuration-v1',input);
      automatic?.dispose();await automatic?.settled();
      release();configuration=input;register();publish();
-     if(!controller)throw new experimental_PluginRpcRefusal({code:'conflict',message:configurationError});
-     return {executionSupported:true,configuration};
+     if(supported&&!controller)throw new experimental_PluginRpcRefusal({code:'conflict',message:`Model selection saved, but Downshift could not activate it. ${configurationError}`});
+     return {executionSupported:supported,configuration};
     }finally{reconfiguring=false;}
    });
   },
@@ -123,8 +129,17 @@ export default async function plugin(bb:BbPluginApi){
    if(!configuration||input.configurationId!==configurationId(configuration))throw new experimental_PluginRpcRefusal({code:'conflict',message:'The model selection changed. Refresh Downshift before switching.'});
    const current=automatic;if(!input.enabled)manualOffPending++;
    try{
-   if(!input.enabled&&current)await current.suppress(latestQuota);
-   return await serialize(async()=>{if(!configuration||input.configurationId!==configurationId(configuration))throw new experimental_PluginRpcRefusal({code:'conflict',message:'The model selection changed. Refresh Downshift before switching.'});const {configurationId:_selectionId,...operation}=input;const next=await set(operation);publish();return next;});
+   let suppressionSaved=true;
+   if(!input.enabled&&current)try{await current.suppress(latestQuota);}catch{suppressionSaved=false;if(automatic===current)current.pauseForManualRecovery();}
+   return await serialize(async()=>{
+    if(!configuration||input.configurationId!==configurationId(configuration))throw new experimental_PluginRpcRefusal({code:'conflict',message:'The model selection changed. Refresh Downshift before switching.'});
+    const {configurationId:_selectionId,...operation}=input;const next=await set(operation);
+    if(!input.enabled&&!suppressionSaved&&current&&automatic===current&&!await current.hasDurableOffPause(next)){
+     publish();throw new experimental_PluginRpcRefusal({code:'conflict',message:'Downshift is off, but its automatic pause could not be saved or confirmed. Auto is paused for this load. Retry manual OFF after storage recovers before reloading.'});
+    }
+    if(current&&automatic===current&&(input.enabled||suppressionSaved))try{await current.acknowledgeManualMode(next);}catch{current.pauseForManualRecovery();}
+    publish();return {...next,...(configuration.autoEnabled&&automatic?{automatic:automatic.view}:{})};
+   });
    }finally{if(!input.enabled)manualOffPending--;}
   },
  });
@@ -133,10 +148,11 @@ export default async function plugin(bb:BbPluginApi){
    quotaSignal=signal;
    while(!signal.aborted&&!disposed){
     const config=configuration,observer=automatic,version=epoch;
-    if(config?.autoEnabled&&observer){
+    // A paused observer keeps its warning; quota polling must not replace it.
+    if(config?.autoEnabled&&observer&&!observer.requiresManualRecovery){
      const {quota,issue}=await readNativeQuota(bb.sdk,config,AbortSignal.any([signal,readingAbort.signal,AbortSignal.timeout(12_000)]));
      if(signal.aborted||disposed)return;
-     if(version===epoch&&configuration===config&&!reconfiguring){latestQuota=quota;await observer.observe(quota);if(!quota&&issue)observer.view={status:'stale',message:issue};publish();}
+     if(version===epoch&&configuration===config&&!reconfiguring){latestQuota=quota;await observer.observe(quota);if(!quota&&issue&&!observer.requiresManualRecovery)observer.view={status:'stale',message:issue};publish();}
     }
     await new Promise<void>(resolve=>{const done=()=>{clearTimeout(timer);signal.removeEventListener('abort',done);resolve();};const timer=setTimeout(done,30_000);signal.addEventListener('abort',done,{once:true});if(signal.aborted)done();});
    }

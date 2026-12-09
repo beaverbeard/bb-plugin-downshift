@@ -18,7 +18,7 @@ function host(initial:Configuration|null=config,stock:any=stockApis(),storage=ne
  const hookHandlers:Record<string,(ctx:any)=>any>={};
  const hooksApi=stock.experimental_hooks&&{...stock.experimental_hooks,on:(hook:string,handler:(ctx:any)=>any)=>{hooks.push(hook);hookHandlers[hook]=handler;}};
  const kv={get:async(key:string)=>storage.get(key),set:async(key:string,value:unknown)=>{storage.set(key,value);},delete:async(key:string)=>{storage.delete(key);},list:async(prefix='')=>[...storage.keys()].filter(k=>k.startsWith(prefix))};
- const bb={pluginId:'downshift',experimental_hooks:hooksApi,events:stock.events,status:{needsConfiguration:(message:string)=>notices.push(message)},storage:{kv},rpc:{register:(_contract:unknown,value:typeof handlers)=>Object.assign(handlers,value)},realtime:{publish:(channel:string)=>signals.push(channel)},background:{service:(id:string)=>services.push(id)},onDispose:(callback:()=>void|Promise<void>)=>cleanup.push(callback),sdk:{threads:stock.threads,providers:{list:async()=>[{id:'other-provider',displayName:'Other Provider',available:true,maintenance:{usage:true}}],models:async()=>({models:[model('main-model'),model('small-model'),model('another-small-model')],modelLoadError:null})}}};
+ const bb={pluginId:'downshift',settings:{define:()=>({})},experimental_hooks:hooksApi,events:stock.events,status:{needsConfiguration:(message:string)=>notices.push(message)},storage:{kv},rpc:{register:(_contract:unknown,value:typeof handlers)=>Object.assign(handlers,value)},realtime:{publish:(channel:string)=>signals.push(channel)},background:{service:(id:string)=>services.push(id)},onDispose:(callback:()=>void|Promise<void>)=>cleanup.push(callback),sdk:{threads:stock.threads,providers:{list:async()=>[{id:'other-provider',displayName:'Other Provider',available:true,maintenance:{usage:true}}],models:async()=>({models:[model('main-model'),model('small-model'),model('another-small-model')],modelLoadError:null})}}};
  return {bb:bb as unknown as BbPluginApi,handlers,services,notices,signals,cleanup,storage,hooks,hookHandlers,kv};
 }
 const operation=(configuration:Configuration=config)=>({enabled:true,expectedGeneration:0,requestId:'5072ce12-1ad6-4b1d-942c-e106ee17747a',configurationId:configurationId(configuration)});
@@ -47,6 +47,14 @@ test('stock BB registers the dispatch hook once and is ready without any compani
  assert.deepEqual(h.hooks,['message.dispatch']);assert.equal(h.notices.length,0);
  const state=h.handlers.economy_state!();assert.equal(state.available,true);assert.equal(state.phase,'off');assert.equal(state.error,null);
  assert.equal(h.handlers.economy_configuration!().executionSupported,true);
+});
+test('BB without the stock APIs still saves the model selection without switching',async()=>{
+ const h=host(null,{...stockApis(),experimental_hooks:undefined});await plugin(h.bb);
+ assert.deepEqual(await h.handlers.economy_configure!(config),{executionSupported:false,configuration:config});
+ assert.deepEqual(h.storage.get('configuration-v1'),config);assert.deepEqual(h.handlers.economy_configuration!(),{executionSupported:false,configuration:config});
+ assert.equal(h.handlers.economy_state!().available,false);await assert.rejects(h.handlers.economy_set!(operation()),/requires BB 0\.51\.0/);
+ await assert.rejects(h.handlers.economy_configure!({...config,primaryModel:'unknown'}));assert.deepEqual(h.storage.get('configuration-v1'),config);
+ const upgraded=host(h.storage.get('configuration-v1') as Configuration);await plugin(upgraded.bb);assert.equal(upgraded.handlers.economy_state!().available,true);
 });
 test('first install has no implied model; selection uses any available provider and survives reload',async()=>{
  const h=host(null);await plugin(h.bb);
@@ -103,4 +111,15 @@ test('shipped files carry no trace of the removed native integration (R14)',asyn
  assert.ok(files.includes('server.ts'));
  for(const file of files){const text=await readFile(file,'utf8');for(const needle of ['experimental_executionPolicies','bb.execution-policy/v1','native-contract'])assert.ok(!text.includes(needle),`${file} mentions ${needle}`);}
 });
-test('package uses public SDK imports only',async()=>{const result=await experimental_scanPublicSdkOnly(process.cwd(),{allow:[/^react$/, /^react-dom$/]});assert.deepEqual(result.violations,[]);assert.deepEqual(result.privateDependencies,[]);});
+test('manual OFF still restores profiles when the suppression record cannot be saved',async()=>{
+ for(const autoEnabled of [false,true]){
+  const selected={...config,autoEnabled},h=host(selected);
+  const set=h.bb.storage.kv.set;(h.bb.storage.kv as {set:typeof set}).set=async(key,value)=>{if(key.startsWith('automatic-'))throw Error('disk full');return set(key,value);};
+  await plugin(h.bb);await h.handlers.economy_set!(operation(selected));
+  const off=await h.handlers.economy_set!({...operation(selected),enabled:false,expectedGeneration:1,requestId:'1d1c4c11-7d0e-4a4e-9a51-2f8b8c1f3d6e'});
+  assert.equal(off.enabled,false);assert.equal(generation(h),2);
+  const automatic=h.handlers.economy_state!().automatic;
+  if(autoEnabled)assert.equal(automatic?.status,'error');else assert.equal(automatic,undefined);
+ }
+});
+test('package uses public SDK imports only',async()=>{const result=await experimental_scanPublicSdkOnly(process.cwd(),{allow:[/^react$/, /^react-dom(?:\/server)?$/]});assert.deepEqual(result.violations,[]);assert.deepEqual(result.privateDependencies,[]);});

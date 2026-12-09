@@ -2,7 +2,7 @@
 
 Switch BB threads between model profiles you choose. Downshift supports models
 and providers available in BB with a confirmed native catalog. Choose your
-provider, main model and a smaller Downshift profile from that same provider.
+provider, main model and a Downshift profile from that provider.
 
 ## Works on stock BB
 
@@ -20,17 +20,22 @@ edited message and compaction.
 ## Your models
 
 Setup asks **“What is your main model?”** using the live BB catalog. Choose your
-provider and a smaller Downshift model from that same provider. There is no
-preselected main model. Available providers with confirmed catalogs can be used;
+provider and a Downshift model from that provider. No main model is preselected.
+Providers with confirmed catalogs can be used;
 unknown reasoning discovery is unavailable. Catalog discovery uses the primary
 machine. Each execution host separately validates the selected profile.
 
 The rabbit/turtle switch supports click, tap, swipe and keyboard controls.
-OFF follows BB’s theme; ON is orange. Active work finishes naturally. Later
+OFF follows BB’s theme; ON is orange. The header switch can be hidden in settings;
+the sidebar control and shared tint remain. Active work finishes naturally. Later
 turns use Downshift; turning it off restores each thread’s original model,
 reasoning and service tier. Other providers keep their settings. Turn Downshift
 off before removing it: if it is removed while on, threads stay on the Downshift
 model until you change it by hand.
+
+When switching is unavailable, either control opens its status. **Clear saved
+appearance** removes only this browser's unconfirmed orange tint, without a model
+command or OFF receipt. Confirmed ON and restoration cannot be dismissed this way.
 
 ## Optional automatic activation
 
@@ -45,8 +50,8 @@ undated windows keep their readings and use conservative group suppression:
 all original members must recover. Unknown/error or missing windows cannot rearm.
 The barrier survives reload; auto never turns Downshift OFF.
 
-Issuer account keys give account scope. When that optional key is absent, auto
-uses explicit provider/machine connection scope, another fresh reading before
+Issuer account keys give account scope. Without one, auto
+uses provider/machine connection scope, another fresh reading before
 CAS, and a new decision UUID instead of replaying old uncertain requests.
 Unreported account changes cannot be proven in connection scope; suppression
 is conservative. No guessed account identity, budget or context-token percentage
@@ -61,3 +66,15 @@ Moving from the former Economy plugin requires an explicit OFF, completed
 restoration, uninstall and new Downshift install. Settings and active state are not
 imported automatically. Follow the migration
 guide in the repository before changing plugin identity.
+
+## Manual OFF and storage recovery
+
+If suppression storage fails during ON → OFF, profiles are restored and auto
+stays paused across reloads. Missing or mismatched manual checkpoints also pause
+auto. Storage repair or quota recovery cannot resume it; manually turn Downshift
+ON when ready.
+
+If suppression cannot be saved and a durable pause cannot be confirmed, that
+request reports a refusal: retry OFF after storage recovers, before reloading. A
+failed request does not confirm a durable pause. The plugin never turns ON just
+to advance a generation.
