@@ -11,10 +11,10 @@ export function DownshiftSetup({onSaved}:{onSaved?:()=>void}){
  const [catalog,setCatalog]=useState<Catalog>({providers:[],models:[],error:null});
  const [provider,setProvider]=useState(''),[main,setMain]=useState(''),[model,setModel]=useState(''),[reasoning,setReasoning]=useState(''),[tier,setTier]=useState('default'),[auto,setAuto]=useState(false);
  const [attempt,setAttempt]=useState(0);
- const [busy,setBusy]=useState(true),[error,setError]=useState(''),[saved,setSaved]=useState(false),[native,setNative]=useState(false);
+ const [busy,setBusy]=useState(true),[error,setError]=useState(''),[saved,setSaved]=useState(false),[supported,setSupported]=useState(false);
  useEffect(()=>{let alive=true;initialized.current=false;setBusy(true);setError('');void(async()=>{
   try{
-   const setup=await rpc.call('economy_configuration');if(!alive)return;setNative(setup.nativeAvailable);
+   const setup=await rpc.call('economy_configuration');if(!alive)return;setSupported(setup.executionSupported);
    const base=JSON.stringify(setup.configuration),draft=readSetupDraft(draftKey,base,legacySetupDraftKeys),c=setup.configuration;
    draftBase.current=base;
    const values=draft??{provider:c?.providerId??'',main:c?.primaryModel??'',model:c?.profile.model??'',reasoning:c?.profile.reasoningLevel??'',tier:c?.profile.serviceTier??'default',auto:c?.autoEnabled??false};
@@ -34,7 +34,7 @@ export function DownshiftSetup({onSaved}:{onSaved?:()=>void}){
  const usage=!!catalog.providers.find(p=>p.id===provider)?.usageSupported;
  async function save(){if(busy)return;setBusy(true);setError('');setSaved(false);const value:Configuration={version:1,providerId:provider,primaryModel:main,profile:{model,reasoningLevel:reasoning,serviceTier:tier},autoEnabled:auto&&usage};try{const result=await rpc.call('economy_configure',value);draftBase.current=JSON.stringify(result.configuration);saveSetupDraft(draftKey,null);setAuto(result.configuration?.autoEnabled??false);setSaved(true);onSaved?.();}catch(e){setError(e instanceof Error?e.message:'Could not save Downshift settings.');}finally{setBusy(false);}}
  return <div className="bb-downshift-setup">
-  {!native&&!busy&&<p className="bb-downshift-note">This BB build lacks the companion native integration, so Downshift cannot switch models here. Your selection is still saved and applies once the integration is available. See the compatibility guide.</p>}
+  {!supported&&!busy&&<p className="bb-downshift-note">Downshift cannot switch models right now: it needs BB 0.51.0 or newer and its stored state. Your selection is still saved and applies once switching is available.</p>}
   <label>Provider<select value={provider} disabled={busy} onChange={e=>void chooseProvider(e.target.value)}><option value="" disabled>Choose your provider</option>{catalog.providers.map(p=><option key={p.id} value={p.id}>{p.label}</option>)}</select></label>
   <label>What is your main model?<select value={main} disabled={busy||!provider} onChange={e=>{setMain(e.target.value);setSaved(false)}}><option value="" disabled>Choose your main model</option>{catalog.models.map(m=><option key={m.model} value={m.model}>{m.label}</option>)}</select></label>
   <label>Downshift model<select value={model} disabled={busy||!main} onChange={e=>{const m=catalog.models.find(m=>m.model===e.target.value);setModel(e.target.value);setReasoning(m?.defaultReasoningLevel??'');setTier('default');setSaved(false);}}><option value="" disabled>Choose a smaller model</option>{catalog.models.map(m=><option key={m.model} value={m.model}>{m.label}</option>)}</select></label>

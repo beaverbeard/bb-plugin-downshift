@@ -6,12 +6,10 @@ Switch BB threads between model profiles you choose. Downshift supports the
 models and providers available in BB with a confirmed native catalog. Choose
 both your main and Downshift profiles within the same provider.
 
-**Experimental: requires a companion BB source build. Stock BB is unsupported.**
-The package includes an implemented, reviewable native integration for the exact
-BB source revision in [NATIVE-INTEGRATION.md](compatibility/NATIVE-INTEGRATION.md).
-This capability has not shipped upstream. Installing the UI alone does not
-change execution. On stock BB the control opens its unavailable status instead
-of switching models.
+**Experimental. Requires BB 0.51.0 or newer; no patch or companion build.**
+Downshift runs on stock BB through BB's message dispatch hook. On older BB the
+control opens its unavailable status instead of switching; a model selection can
+still be saved.
 
 ## Screenshots
 
@@ -41,11 +39,11 @@ through BB’s primary-machine catalog; otherwise setup reports that no confirme
 models are available. Target hosts still validate the profile independently.
 
 The main model identifies your usual workload and quota context. Turning Downshift
-OFF restores **each thread’s original profile**, including inherited model,
-reasoning, Fast, permission and source values. It does not replace every thread
-with the main model. Other providers keep their execution. Active calls finish
-naturally; the next native boundary uses the selected profile. Change model
-selection only after OFF restoration completes.
+OFF restores **each thread’s original profile**: the model, reasoning and service
+tier it had before Downshift first changed it. It does not replace every thread
+with the main model. Other providers keep their execution. Active turns finish
+naturally; the next new turn uses the selected profile. Change model selection
+only after OFF restoration completes.
 
 ## Automatic activation
 
@@ -64,8 +62,7 @@ undated windows retain their separate readings but share a conservative decision
 group: any-low triggers, and manual OFF requires all original group members to
 recover. A missing member, unknown/error response or label/order change cannot
 remove this barrier. OFF during unknown quota durably binds the first confirmed
-windows. Existing v1 automatic records migrate conservatively; native identity
-and restoration journals stay unchanged.
+windows. Existing v1 automatic records migrate conservatively.
 
 If the provider supplies an issuer account key, decisions are account-scoped.
 Otherwise decisions are explicitly **connection-scoped** to the selected provider
@@ -97,32 +94,59 @@ If the controller reports that switching is unavailable, either control opens
 its status. **Clear saved appearance** removes an unconfirmed orange tint from
 this browser, including after a reload. It sends no model-switch command and is
 not an OFF receipt. Confirmed ON and profile restoration cannot be dismissed this
-way. Switching still requires the compatible native integration.
+way.
 
 A compact switch is available in the header and in the sidebar footer. Turn off
 **Show the switch in the page header** in Downshift settings to keep only the
 sidebar control; state and the warm tint remain shared. Model selections can be
-saved on stock BB, but switching still requires the native integration. Unsaved
+saved on BB older than 0.51.0, but switching there stays unavailable. Unsaved
 setup from either older setup surface migrates to the shared draft without
 deleting the old local data.
 
 There is no quota percentage widget. Quota is read internally for automatic
 activation; an independent quota display can be installed separately.
 
-## Native installation and compatibility
+## How Downshift works on stock BB
 
-Follow [the companion build guide](compatibility/NATIVE-INTEGRATION.md). The
-source helper checks an exact clean upstream checkout and the patch checksum.
-It is read-only unless `--apply` is supplied. It never patches an installed
-runtime, restarts a service or changes auto-update settings. Server and execution
-hosts must use the compatible native build, including host protocol 273.
+Downshift checks every new turn of the selected provider before BB sends it.
+Nothing changes in BB itself, and threads of other providers are left alone.
 
-Manifest engine ranges express SDK/build compatibility only. They do not imply
-the capability exists in stock BB. Runtime detection requires `bb.execution-policy/v1`
-and every specified execution, catalog-validation and restoration semantic.
-It also requires `consistent-durable-registry`; companion builds without the
-registry/journal recovery check are refused, even if their protocol matches.
-There is no polling-based execution rewrite or mass thread-option mutation.
+- **First-turn hold.** While ON, the first turn of a thread that is not yet on
+  the Downshift profile waits briefly: Downshift rewrites the queued message and
+  pins the Downshift model and reasoning on the thread, then releases it. Later
+  turns already match and start without a hold. The composer shows the Downshift
+  model. A composer where you picked another model by hand keeps showing that
+  pick until you reload the page or switch threads; each turn sent from it is
+  still held briefly and runs on the Downshift profile.
+- **Hold, never fall back.** If the profile cannot be applied (the thread's host
+  is offline, the host does not offer the Downshift model, or another error), the
+  message stays queued with a reason that names Downshift. Downshift retries on
+  its own and releases it once the profile applies. BB's **Send now** on a held
+  message runs it as requested, bypassing Downshift; turning Downshift OFF also
+  releases it on the original profile. If Downshift cannot load its stored
+  state at start, turns of the selected provider are held with that error as the
+  reason while it retries, and released once it loads.
+- **Two paths Downshift cannot intercept.** The re-send of an edited message and
+  compaction do not pass BB's dispatch hook. On a thread with the Downshift model
+  pinned they normally run on it, but an edited message that explicitly asks for
+  another model runs on that model.
+- **Turns already running** finish on their current profile; steering a running
+  turn is not intercepted.
+- **After OFF.** Each touched thread gets its original model and reasoning back.
+  Its service tier applies on the thread's first turn after OFF; if that turn
+  would run on a different tier, it is held once and rewritten. A thread whose
+  host is offline at OFF is restored later and never runs on the Downshift
+  profile in the meantime. Model changes made by hand while ON are discarded.
+- **Reloads and restarts.** The switch and each thread's original profile are
+  stored in the plugin's own storage, so OFF still restores correctly after a
+  plugin reload, BB restart, or disable and enable.
+
+## Upgrading from the patched build
+
+Earlier Downshift releases needed a companion BB source build. Their restore
+records live in that build and stock BB cannot read them. Before upgrading, turn
+Downshift **OFF** on the patched build and wait until its details read **Off**.
+Then update BB to 0.51.0 or newer and install this release.
 
 ## Build and inspect
 
@@ -149,8 +173,6 @@ Moving from the former Economy plugin? Follow the explicit
 The plugin ID changes to `downshift`; existing journals and settings are not
 automatically migrated. Legacy v1 RPC method names remain stable.
 
-After choosing the companion server explicitly:
-
 ```sh
 bb plugin install . --yes
 bb plugin rpc call downshift economy_configuration --json
@@ -160,23 +182,27 @@ bb plugin uninstall downshift
 ```
 
 Configure models through the UI, then require `available:true`, no state error,
-and the profile you selected. Installing alone does not enable Downshift; save your model selection first.
-Removing the plugin removes its UI and palette attribute. Native provenance and
-restore readers remain in core. Never delete their journals or replace core with
-an older binary as an uninstall shortcut.
+and the profile you selected. Installing alone does not enable Downshift; save
+your model selection first.
+
+**Turn Downshift OFF before you disable or uninstall it.** BB gives plugins no
+uninstall step. If you remove Downshift while it is ON, touched threads stay on
+the Downshift model and you change their model by hand. Messages Downshift was
+holding are released by BB as they are: a message already rewritten runs on the
+Downshift profile, and a message held because the profile could not be applied
+runs on its requested model. Removing the plugin also removes its UI and palette
+attribute.
 
 ## Privacy and license
 
 The package ships no account data, thread history, database, configuration or
 credentials. Quota normalization discards account email, plan and unrelated
-fields; durable source/window identities are hashes, never raw account keys. Marketplace captures use a separate empty BB instance. Native transport
-and scripted bridge tests are identified separately from real subscribed model
-calls; no real model continuation is claimed without that evidence.
+fields; durable source/window identities are hashes, never raw account keys. Marketplace captures use a separate empty BB instance. Tests use the SDK's
+fake host and scripted queues; they make no real model calls.
 
 MIT. The turtle branding and rabbit/turtle control silhouettes use Material
 Design Icons under Apache-2.0. Artwork,
-provenance and licenses are in `assets/`. The upstream BB license accompanies
-the source patch under `compatibility/`.
+provenance and licenses are in `assets/`.
 
 ### Manual OFF and storage recovery
 
@@ -185,10 +211,8 @@ record cannot be saved. Automatic activation then stays paused across reloads.
 A missing, damaged or mismatched manual-mode checkpoint also pauses it; quota
 recovery or a storage repair alone never re-enables Downshift. When ready, turn
 Downshift on manually. A successful manual switch and checkpoint save restore
-normal automatic behavior. An existing OFF policy upgraded without a checkpoint
-also requires this explicit action.
+normal automatic behavior.
 
-A repeated OFF on an already-off native policy may not advance its generation.
 If automatic suppression cannot be saved and no durable pause can be confirmed,
 the RPC reports a refusal even though the current mode is off. Retry manual OFF
 after repairing storage before reloading. A failed request is not a confirmed

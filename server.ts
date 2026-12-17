@@ -1,13 +1,17 @@
 import {defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi} from '@get-bb/plugin-sdk';
 import {z} from 'zod';
 import {AutomaticDownshift, type AutomaticRecord, type QuotaSnapshot, type ModeOperation} from './lib/automatic';
-import {nativeCapability, type NativeController} from './lib/native-contract';
+import {registerDispatchHook} from './lib/dispatch-decision';
+import {Journal, SwitchConflictError} from './lib/journal';
+import {StockController,startingSnapshot} from './lib/stock-controller';
 import {readNativeQuota} from './lib/quota-source';
+import {missingStockApis,unsupportedMessage} from './lib/stock-capability';
 import {downshiftStateSchema, downshiftSetSchema, unavailableDownshift, type DownshiftState} from './lib/state';
 import {catalogSchema,configurationSchema,checkSelection,type Catalog,type Configuration} from './lib/configuration';
-import {policyId,configurationId} from './lib/policy-id';
+import {configurationId} from './lib/policy-id';
 
-const setupSchema=z.object({nativeAvailable:z.boolean(),configuration:configurationSchema.nullable()});
+const manualCheckpointId='journal-v1';
+const setupSchema=z.object({executionSupported:z.boolean(),configuration:configurationSchema.nullable()});
 export const rpcContract=defineRpcContract({
  economy_state:{input:z.null(),output:downshiftStateSchema},
  economy_set:{input:downshiftSetSchema,output:downshiftStateSchema},
@@ -15,18 +19,26 @@ export const rpcContract=defineRpcContract({
  economy_catalog:{input:z.object({providerId:z.string().max(64).nullable()}),output:catalogSchema},
  economy_configure:{input:configurationSchema,output:setupSchema},
 });
-const missing='Switching requires the native bb.execution-policy/v1 capability, which stock BB lacks. A model selection can still be saved. See the package compatibility guide.';
 
 export default async function plugin(bb:BbPluginApi){
  // Read by the app; BB renders the toggle on the plugin's settings page.
  bb.settings.define({showHeaderSwitch:{type:'boolean',label:'Show the switch in the page header',description:'Off hides the header switch only. Downshift keeps working, and the app-wide tint still shows while it is on.',default:true}});
- const native=nativeCapability((bb as BbPluginApi&{experimental_executionPolicies?:unknown}).experimental_executionPolicies);
- const stored=await bb.storage.kv.get<unknown>('configuration-v1');
- const parsed=configurationSchema.safeParse(stored);
- let configuration:Configuration|null=parsed.success?parsed.data:null;
- let controller:NativeController|null=null,unsubscribe=()=>{},automatic:AutomaticDownshift|null=null;
- let configurationError=native?'Choose your main model and a Downshift model in Downshift settings.':missing;
+ const absent=missingStockApis(bb),unsupported=absent.length?unsupportedMessage(absent):null;
+ let configuration:Configuration|null=null,journal:Journal|null=null;
+ let controller:StockController|null=null,unsubscribe=()=>{},automatic:AutomaticDownshift|null=null;
+ let configurationError=unsupported??'Choose your main model and a Downshift model in Downshift settings.';
  let latestQuota:QuotaSnapshot|null=null,quotaSignal:AbortSignal|null=null,disposed=false,reconfiguring=false,epoch=0,manualOffPending=0;
+ let journalError:string|null=null;
+ // One handler for the plugin's lifetime; it reads whichever controller is current (KTD2).
+ if(!unsupported)registerDispatchHook(bb,()=>disposed?null:controller?.snapshot()??(configuration&&!journal?startingSnapshot(configuration,journalError):null));
+ const parsed=configurationSchema.safeParse(await bb.storage.kv.get<unknown>('configuration-v1'));
+ configuration=parsed.success?parsed.data:null;
+ const loadJournal=async()=>{
+  try{journal=await Journal.load(bb.storage.kv);journalError=null;return true;}
+  catch(error){journalError=configurationError=`Downshift could not load its journal: ${error instanceof Error?error.message.slice(0,500):'unknown error'}`;return false;}
+ };
+ if(!unsupported)await loadJournal();
+ let supported=!!journal;
  let readingAbort=new AbortController();
  let operations:Promise<unknown>=Promise.resolve();
  const serialize=<T,>(action:()=>Promise<T>):Promise<T>=>{const result=operations.then(action);operations=result.catch(()=>{});return result;};
@@ -34,36 +46,44 @@ export default async function plugin(bb:BbPluginApi){
  const status=():DownshiftState=>{
   if(!controller)return unavailableDownshift(configurationError);
   try{return {...downshiftStateSchema.parse(controller.status()),configurationId:configuration?configurationId(configuration):null};}
-  catch{return unavailableDownshift('The native controller returned an invalid state. No switch is allowed.');}
+  catch{return unavailableDownshift('The Downshift controller returned an invalid state. No switch is allowed.');}
  };
- const set=(input:ModeOperation):DownshiftState=>{
+ const set=async(input:ModeOperation):Promise<DownshiftState>=>{
   if(!controller||disposed)throw new experimental_PluginRpcRefusal({code:'conflict',message:configurationError});
-  try{controller.set(input);return status();}
-  catch(error){if(error instanceof Error&&(error as Error&{code?:string}).code==='execution_policy_conflict')throw new experimental_PluginRpcRefusal({code:'conflict',message:error.message});throw error;}
+  try{await controller.set(input);return status();}
+  catch(error){if(error instanceof SwitchConflictError)throw new experimental_PluginRpcRefusal({code:'conflict',message:error.message});throw error;}
  };
  const release=()=>{epoch++;readingAbort.abort();readingAbort=new AbortController();automatic?.dispose();automatic=null;unsubscribe();unsubscribe=()=>{};controller?.release();controller=null;latestQuota=null;};
  const register=()=>{
-  if(!native||!configuration||disposed)return;
-  const config=configuration,id=policyId(config);
+  if(!journal||!configuration||disposed)return;
+  const config=configuration;
   try{
-   const handle=native.register({id,providerId:config.providerId,profile:config.profile});
-   // Validate before adopting the handle: release() on a malformed handle would throw out of the catch below and abort plugin startup.
-   // A rejected handle that can still release its registration must do so, or it holds the provider until unload.
-   if(!handle||!['status','set','subscribe','release'].every(k=>typeof(handle as unknown as Record<string,unknown>)[k]==='function')){const rejected=handle as {release?:unknown}|null;if(typeof rejected?.release==='function')try{rejected.release();}catch{}throw Error('Invalid native controller');}
-   controller=handle;
-   unsubscribe=handle.subscribe(publish);
+   const handle=new StockController({bb,journal,configuration:config});controller=handle;
+   unsubscribe=handle.subscribe(publish);handle.start();
    automatic=new AutomaticDownshift({
     load:async()=>(await bb.storage.kv.get<AutomaticRecord>(`automatic-v2:${config.providerId}`))??(await bb.storage.kv.get<unknown>(`automatic-v1:${config.providerId}`))??null,
     save:value=>bb.storage.kv.set(`automatic-v2:${config.providerId}`,value),
-    manualCheckpoint:{policyId:id,load:()=>bb.storage.kv.get<unknown>(`automatic-manual-v1:${id}`),save:value=>bb.storage.kv.set(`automatic-manual-v1:${id}`,value)},
+    // The journal's switch generation is global across selections, so the checkpoint has one fixed key.
+    manualCheckpoint:{policyId:manualCheckpointId,load:()=>bb.storage.kv.get<unknown>(`automatic-manual-v1:${manualCheckpointId}`),save:value=>bb.storage.kv.set(`automatic-manual-v1:${manualCheckpointId}`,value)},
     mode:status,set:input=>{if(disposed||reconfiguring||manualOffPending>0||!quotaSignal||quotaSignal.aborted||configuration!==config)throw Error('Configuration changed');return set(input);},
     providerId:config.providerId,primaryModel:config.primaryModel,policyId:configurationId(config),
     confirm:async()=>{if(!quotaSignal||disposed||reconfiguring||configuration!==config)return null;const read=await readNativeQuota(bb.sdk,config,AbortSignal.any([quotaSignal,readingAbort.signal,AbortSignal.timeout(12_000)]));return read.quota;},
    });
-  }catch(error){configurationError=`Native Downshift registration failed: ${error instanceof Error?error.message.slice(0,500):'Invalid controller response.'}`;release();}
+  }catch(error){configurationError=`Downshift could not start: ${error instanceof Error?error.message.slice(0,500):'unknown error'}`;release();}
  };
  register();
- if(!native)bb.status.needsConfiguration(missing);
+ if(unsupported)bb.status.needsConfiguration(unsupported);
+ // A failed load keeps turns held with its reason (hold, never fall back) and retries until it loads.
+ // BB clears needs-configuration only on reload, so the error shows in the state and hold reason instead.
+ if(!unsupported&&!journal)void(async()=>{
+  for(let delay=2_000;!disposed;delay=Math.min(60_000,delay*2)){
+   await new Promise(resolve=>setTimeout(resolve,delay));
+   if(disposed||!await loadJournal()||disposed)continue;
+   supported=true;configurationError='Choose your main model and a Downshift model in Downshift settings.';
+   // The controller's start sweep reconciles and releases the turns held meanwhile.
+   register();publish();return;
+  }
+ })();
  bb.onDispose(async()=>{disposed=true;const previous=automatic;release();await previous?.settled();});
  const catalog=async(providerId:string|null):Promise<Catalog>=>{
   const signal=AbortSignal.timeout(12_000);
@@ -82,24 +102,24 @@ export default async function plugin(bb:BbPluginApi){
  };
  bb.rpc.register(rpcContract,{
   economy_state:()=>({...status(),...(configuration?.autoEnabled&&automatic?{automatic:automatic.view}:{})}),
-  economy_configuration:()=>({nativeAvailable:!!native,configuration}),
+  economy_configuration:()=>({executionSupported:supported,configuration}),
   economy_catalog:input=>catalog(input.providerId),
   economy_configure:async input=>{
-   // A selection is plain data: persist it even without the native capability so it survives reloads and applies once native support exists.
+   // A selection is plain data: persist it even when switching is unavailable so it survives reloads and applies once it is.
    if(disposed)throw new experimental_PluginRpcRefusal({code:'conflict',message:'Downshift was unloaded.'});
    input=configurationSchema.parse(input);
    checkSelection(input,await catalog(input.providerId));
    return serialize(async()=>{
     if(disposed)throw Error('Downshift was unloaded.');
-    if(controller&&JSON.stringify(input)===JSON.stringify(configuration))return {nativeAvailable:true,configuration};
+    if(controller&&JSON.stringify(input)===JSON.stringify(configuration))return {executionSupported:true,configuration};
     if(controller&&status().phase!=='off')throw new experimental_PluginRpcRefusal({code:'conflict',message:'Turn Downshift off and wait for restoration before changing models.'});
     reconfiguring=true;readingAbort.abort();readingAbort=new AbortController();
     try{
      await bb.storage.kv.set('configuration-v1',input);
      automatic?.dispose();await automatic?.settled();
      release();configuration=input;register();publish();
-     if(native&&!controller)throw new experimental_PluginRpcRefusal({code:'conflict',message:`Model selection saved, but Downshift could not activate it. ${configurationError}`});
-     return {nativeAvailable:!!native,configuration};
+     if(supported&&!controller)throw new experimental_PluginRpcRefusal({code:'conflict',message:`Model selection saved, but Downshift could not activate it. ${configurationError}`});
+     return {executionSupported:supported,configuration};
     }finally{reconfiguring=false;}
    });
   },
@@ -113,7 +133,7 @@ export default async function plugin(bb:BbPluginApi){
    if(!input.enabled&&current)try{await current.suppress(latestQuota);}catch{suppressionSaved=false;if(automatic===current)current.pauseForManualRecovery();}
    return await serialize(async()=>{
     if(!configuration||input.configurationId!==configurationId(configuration))throw new experimental_PluginRpcRefusal({code:'conflict',message:'The model selection changed. Refresh Downshift before switching.'});
-    const {configurationId:_selectionId,...operation}=input;const next=set(operation);
+    const {configurationId:_selectionId,...operation}=input;const next=await set(operation);
     if(!input.enabled&&!suppressionSaved&&current&&automatic===current&&!await current.hasDurableOffPause(next)){
      publish();throw new experimental_PluginRpcRefusal({code:'conflict',message:'Downshift is off, but its automatic pause could not be saved or confirmed. Auto is paused for this load. Retry manual OFF after storage recovers before reloading.'});
     }
