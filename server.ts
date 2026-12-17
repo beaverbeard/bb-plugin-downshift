@@ -1,24 +1,19 @@
-import {defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi} from '@get-bb/plugin-sdk';
-import {z} from 'zod';
+import {experimental_PluginRpcRefusal, type BbPluginApi} from '@get-bb/plugin-sdk';
+import {rpcContract} from './lib/contract';
 import {AutomaticDownshift, type AutomaticRecord, type QuotaSnapshot, type ModeOperation} from './lib/automatic';
 import {registerDispatchHook} from './lib/dispatch-decision';
 import {Journal, SwitchConflictError} from './lib/journal';
 import {StockController,startingSnapshot} from './lib/stock-controller';
 import {readNativeQuota} from './lib/quota-source';
 import {missingStockApis,unsupportedMessage} from './lib/stock-capability';
-import {downshiftStateSchema, downshiftSetSchema, unavailableDownshift, type DownshiftState} from './lib/state';
-import {catalogSchema,configurationSchema,checkSelection,type Catalog,type Configuration} from './lib/configuration';
+import {downshiftStateSchema, unavailableDownshift, type DownshiftState} from './lib/state';
+import {configurationSchema,checkSelection,type Catalog,type Configuration} from './lib/configuration';
 import {configurationId} from './lib/policy-id';
 
+const readTimeoutMs=12_000;
+const configurationKey='configuration-v1';
 const manualCheckpointId='journal-v1';
-const setupSchema=z.object({executionSupported:z.boolean(),configuration:configurationSchema.nullable()});
-export const rpcContract=defineRpcContract({
- economy_state:{input:z.null(),output:downshiftStateSchema},
- economy_set:{input:downshiftSetSchema,output:downshiftStateSchema},
- economy_configuration:{input:z.null(),output:setupSchema},
- economy_catalog:{input:z.object({providerId:z.string().max(64).nullable()}),output:catalogSchema},
- economy_configure:{input:configurationSchema,output:setupSchema},
-});
+export {rpcContract};
 
 export default async function plugin(bb:BbPluginApi){
  // Read by the app; BB renders the toggle on the plugin's settings page.
@@ -31,7 +26,7 @@ export default async function plugin(bb:BbPluginApi){
  let journalError:string|null=null;
  // One handler for the plugin's lifetime; it reads whichever controller is current (KTD2).
  if(!unsupported)registerDispatchHook(bb,()=>disposed?null:controller?.snapshot()??(configuration&&!journal?startingSnapshot(configuration,journalError):null));
- const parsed=configurationSchema.safeParse(await bb.storage.kv.get<unknown>('configuration-v1'));
+ const parsed=configurationSchema.safeParse(await bb.storage.kv.get<unknown>(configurationKey));
  configuration=parsed.success?parsed.data:null;
  const loadJournal=async()=>{
   try{journal=await Journal.load(bb.storage.kv);journalError=null;return true;}
@@ -54,20 +49,22 @@ export default async function plugin(bb:BbPluginApi){
   catch(error){if(error instanceof SwitchConflictError)throw new experimental_PluginRpcRefusal({code:'conflict',message:error.message});throw error;}
  };
  const release=()=>{epoch++;readingAbort.abort();readingAbort=new AbortController();automatic?.dispose();automatic=null;unsubscribe();unsubscribe=()=>{};controller?.release();controller=null;latestQuota=null;};
+ const quotaReadSignal=(signal:AbortSignal)=>AbortSignal.any([signal,readingAbort.signal,AbortSignal.timeout(readTimeoutMs)]);
  const register=()=>{
   if(!journal||!configuration||disposed)return;
   const config=configuration;
+  const automaticKey=`automatic-v2:${config.providerId}`;
   try{
    const handle=new StockController({bb,journal,configuration:config});controller=handle;
    unsubscribe=handle.subscribe(publish);handle.start();
    automatic=new AutomaticDownshift({
-    load:async()=>(await bb.storage.kv.get<AutomaticRecord>(`automatic-v2:${config.providerId}`))??(await bb.storage.kv.get<unknown>(`automatic-v1:${config.providerId}`))??null,
-    save:value=>bb.storage.kv.set(`automatic-v2:${config.providerId}`,value),
+    load:async()=>(await bb.storage.kv.get<AutomaticRecord>(automaticKey))??(await bb.storage.kv.get<unknown>(`automatic-v1:${config.providerId}`))??null,
+    save:value=>bb.storage.kv.set(automaticKey,value),
     // The journal's switch generation is global across selections, so the checkpoint has one fixed key.
     manualCheckpoint:{policyId:manualCheckpointId,load:()=>bb.storage.kv.get<unknown>(`automatic-manual-v1:${manualCheckpointId}`),save:value=>bb.storage.kv.set(`automatic-manual-v1:${manualCheckpointId}`,value)},
     mode:status,set:input=>{if(disposed||reconfiguring||manualOffPending>0||!quotaSignal||quotaSignal.aborted||configuration!==config)throw Error('Configuration changed');return set(input);},
     providerId:config.providerId,primaryModel:config.primaryModel,policyId:configurationId(config),
-    confirm:async()=>{if(!quotaSignal||disposed||reconfiguring||configuration!==config)return null;const read=await readNativeQuota(bb.sdk,config,AbortSignal.any([quotaSignal,readingAbort.signal,AbortSignal.timeout(12_000)]));return read.quota;},
+    confirm:async()=>{if(!quotaSignal||disposed||reconfiguring||configuration!==config)return null;const read=await readNativeQuota(bb.sdk,config,quotaReadSignal(quotaSignal));return read.quota;},
    });
   }catch(error){configurationError=`Downshift could not start: ${error instanceof Error?error.message.slice(0,500):'unknown error'}`;release();}
  };
@@ -86,7 +83,7 @@ export default async function plugin(bb:BbPluginApi){
  })();
  bb.onDispose(async()=>{disposed=true;const previous=automatic;release();await previous?.settled();});
  const catalog=async(providerId:string|null):Promise<Catalog>=>{
-  const signal=AbortSignal.timeout(12_000);
+  const signal=AbortSignal.timeout(readTimeoutMs);
   const providers=(await bb.sdk.providers.list({signal})).filter(p=>p.available).map(p=>({id:p.id,label:p.displayName,usageSupported:p.maintenance.usage}));
   if(!providerId)return {providers,models:[],error:null};
   if(!providers.some(p=>p.id===providerId))return {providers,models:[],error:'This provider is unavailable.'};
@@ -100,6 +97,9 @@ export default async function plugin(bb:BbPluginApi){
   }));
   return {providers,models,error:models.length?null:'No confirmed models are available on the primary machine.'};
  };
+ function checkSelectionId(selection:Configuration|null,id:string):asserts selection is Configuration{
+  if(!selection||id!==configurationId(selection))throw new experimental_PluginRpcRefusal({code:'conflict',message:'The model selection changed. Refresh Downshift before switching.'});
+ }
  bb.rpc.register(rpcContract,{
   economy_state:()=>({...status(),...(configuration?.autoEnabled&&automatic?{automatic:automatic.view}:{})}),
   economy_configuration:()=>({executionSupported:supported,configuration}),
@@ -115,7 +115,7 @@ export default async function plugin(bb:BbPluginApi){
     if(controller&&status().phase!=='off')throw new experimental_PluginRpcRefusal({code:'conflict',message:'Turn Downshift off and wait for restoration before changing models.'});
     reconfiguring=true;readingAbort.abort();readingAbort=new AbortController();
     try{
-     await bb.storage.kv.set('configuration-v1',input);
+     await bb.storage.kv.set(configurationKey,input);
      automatic?.dispose();await automatic?.settled();
      release();configuration=input;register();publish();
      if(supported&&!controller)throw new experimental_PluginRpcRefusal({code:'conflict',message:`Model selection saved, but Downshift could not activate it. ${configurationError}`});
@@ -126,13 +126,13 @@ export default async function plugin(bb:BbPluginApi){
   economy_set:async input=>{
    // Suppression must finish before entering the mutation queue used by auto ON.
    // A manual OFF therefore remains the final operation even if an auto request was already prepared.
-   if(!configuration||input.configurationId!==configurationId(configuration))throw new experimental_PluginRpcRefusal({code:'conflict',message:'The model selection changed. Refresh Downshift before switching.'});
+   checkSelectionId(configuration,input.configurationId);
    const current=automatic;if(!input.enabled)manualOffPending++;
    try{
    let suppressionSaved=true;
    if(!input.enabled&&current)try{await current.suppress(latestQuota);}catch{suppressionSaved=false;if(automatic===current)current.pauseForManualRecovery();}
    return await serialize(async()=>{
-    if(!configuration||input.configurationId!==configurationId(configuration))throw new experimental_PluginRpcRefusal({code:'conflict',message:'The model selection changed. Refresh Downshift before switching.'});
+    checkSelectionId(configuration,input.configurationId);
     const {configurationId:_selectionId,...operation}=input;const next=await set(operation);
     if(!input.enabled&&!suppressionSaved&&current&&automatic===current&&!await current.hasDurableOffPause(next)){
      publish();throw new experimental_PluginRpcRefusal({code:'conflict',message:'Downshift is off, but its automatic pause could not be saved or confirmed. Auto is paused for this load. Retry manual OFF after storage recovers before reloading.'});
@@ -150,7 +150,7 @@ export default async function plugin(bb:BbPluginApi){
     const config=configuration,observer=automatic,version=epoch;
     // A paused observer keeps its warning; quota polling must not replace it.
     if(config?.autoEnabled&&observer&&!observer.requiresManualRecovery){
-     const {quota,issue}=await readNativeQuota(bb.sdk,config,AbortSignal.any([signal,readingAbort.signal,AbortSignal.timeout(12_000)]));
+     const {quota,issue}=await readNativeQuota(bb.sdk,config,quotaReadSignal(signal));
      if(signal.aborted||disposed)return;
      if(version===epoch&&configuration===config&&!reconfiguring){latestQuota=quota;await observer.observe(quota);if(!quota&&issue&&!observer.requiresManualRecovery)observer.view={status:'stale',message:issue};publish();}
     }

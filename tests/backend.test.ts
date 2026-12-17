@@ -23,18 +23,23 @@ function host(initial:Configuration|null=config,stock:any=stockApis(),storage=ne
 }
 const operation=(configuration:Configuration=config)=>({enabled:true,expectedGeneration:0,requestId:'5072ce12-1ad6-4b1d-942c-e106ee17747a',configurationId:configurationId(configuration)});
 const generation=(h:ReturnType<typeof host>)=>(h.storage.get(switchKey) as {generation:number}|undefined)?.generation??0;
+function missingApiCases(){
+ const full=stockApis();
+ return [
+  {stock:{...full,experimental_hooks:undefined},expected:['experimental_hooks.on','experimental_hooks.recheck']},
+  {stock:{...full,threads:{...full.threads,queuedMessages:{list:fn,setGroupBoundary:fn}}},expected:['sdk.threads.queuedMessages.update']},
+  {stock:{...full,threads:{...full.threads,queuedMessages:{list:fn,update:fn}}},expected:['sdk.threads.queuedMessages.setGroupBoundary']},
+ ];
+}
 test('stock capability probe names each missing API',()=>{
  const full=stockApis(),probe=(b:any)=>missingStockApis({experimental_hooks:b.experimental_hooks,events:b.events,sdk:{threads:b.threads}} as unknown as BbPluginApi);
  assert.deepEqual(probe(full),[]);
- assert.deepEqual(probe({...full,experimental_hooks:undefined}),['experimental_hooks.on','experimental_hooks.recheck']);
- assert.deepEqual(probe({...full,threads:{...full.threads,queuedMessages:{list:fn,setGroupBoundary:fn}}}),['sdk.threads.queuedMessages.update']);
- assert.deepEqual(probe({...full,threads:{...full.threads,queuedMessages:{list:fn,update:fn}}}),['sdk.threads.queuedMessages.setGroupBoundary']);
+ for(const {stock,expected} of missingApiCases())assert.deepEqual(probe(stock),expected);
  assert.deepEqual(probe({...full,threads:{...full.threads,defaultExecutionOptions:undefined}}),['sdk.threads.defaultExecutionOptions']);
  assert.match(unsupportedMessage(['experimental_hooks.on']),/^Downshift requires BB 0\.51\.0 or newer/);
 });
 test('older BB without the stock APIs shows the unsupported state and refuses the switch',async()=>{
- const full=stockApis();
- for(const stock of [{...full,experimental_hooks:undefined},{...full,threads:{...full.threads,queuedMessages:{list:fn,setGroupBoundary:fn}}},{...full,threads:{...full.threads,queuedMessages:{list:fn,update:fn}}}]){
+ for(const {stock} of missingApiCases()){
   const h=host(config,stock);await plugin(h.bb);
   const state=h.handlers.economy_state!();assert.equal(state.available,false);assert.match(state.error,/requires BB 0\.51\.0 or newer/);
   assert.equal(h.notices.length,1);assert.match(h.notices[0]!,/requires BB 0\.51\.0 or newer/);
@@ -123,3 +128,46 @@ test('manual OFF still restores profiles when the suppression record cannot be s
  }
 });
 test('package uses public SDK imports only',async()=>{const result=await experimental_scanPublicSdkOnly(process.cwd(),{allow:[/^react$/, /^react-dom(?:\/server)?$/]});assert.deepEqual(result.violations,[]);assert.deepEqual(result.privateDependencies,[]);});
+test('a missing queue method is reported by the running plugin',async()=>{
+ const stock=stockApis();
+ const h=host(config,{...stock,threads:{...stock.threads,queuedMessages:{...stock.threads.queuedMessages,update:null}}});
+ await plugin(h.bb);
+ assert.equal(h.handlers.economy_state!().error,unsupportedMessage(['sdk.threads.queuedMessages.update']));
+});
+test('the persisted selection wins over unrelated configuration versions',async()=>{
+ const h=host(null);
+ h.storage.set('configuration-v1',config);
+ h.storage.set('configuration-v2',{...config,primaryModel:'unknown'});
+ await plugin(h.bb);
+ assert.deepEqual(h.handlers.economy_configuration!().configuration,config);
+});
+test('each catalog request has its own cancellation signal',async()=>{
+ const h=host(),signals:AbortSignal[]=[];
+ const providers=h.bb.sdk.providers,original=providers.list;
+ providers.list=async input=>{signals.push(input!.signal!);return original(input);};
+ await plugin(h.bb);
+ await h.handlers.economy_catalog!({providerId:null});
+ await h.handlers.economy_catalog!({providerId:null});
+ assert.ok(signals[0] instanceof AbortSignal);
+ assert.notEqual(signals[0],signals[1]);
+});
+test('a switch queued during a configuration write rechecks the selection before mutation',async()=>{
+ const h=host();await plugin(h.bb);
+ let start!:()=>void,release!:()=>void;
+ const started=new Promise<void>(resolve=>{start=resolve;}),finish=new Promise<void>(resolve=>{release=resolve;});
+ const save=h.kv.set;
+ h.kv.set=async(key,value)=>{
+  if(key==='configuration-v1'){start();await finish;}
+  return save(key,value);
+ };
+ const changing=h.handlers.economy_configure!({...config,profile:{...config.profile,model:'another-small-model'}});
+ await started;
+ const switching=h.handlers.economy_set!(operation());
+ release();await changing;
+ await assert.rejects(switching,/model selection changed/);
+ assert.equal(generation(h),0);
+});
+test('the server exports exactly the five existing RPC names',async()=>{
+ const {rpcContract}=await import('../server');
+ assert.deepEqual(Object.keys(rpcContract).sort(),['economy_catalog','economy_configuration','economy_configure','economy_set','economy_state']);
+});
