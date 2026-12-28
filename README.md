@@ -193,6 +193,12 @@ Downshift profile, and a message held because the profile could not be applied
 runs on its requested model. Removing the plugin also removes its UI and palette
 attribute.
 
+## The riidaktor newsletter
+
+In riidaktor, our Russian-language newsletter, we explore how to write and edit with AI. Learn to give agents clearer briefs, retain your own voice, and check facts.
+
+[Subscribe to the newsletter →](https://redaktozavr.ru/rAIdactor?utm_source=skills)
+
 ## Privacy and license
 
 The package ships no account data, thread history, database, configuration or
