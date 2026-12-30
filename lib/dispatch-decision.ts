@@ -47,11 +47,15 @@ export function decide(ctx: MessageDispatchHookContext, s: DispatchSnapshot | nu
 }
 
 /** Registers the one `message.dispatch` handler; it reads whichever snapshot is current (KTD2). */
-export function registerDispatchHook(bb: Pick<BbPluginApi, 'experimental_hooks'>, current: () => DispatchSnapshot | null) {
+export function registerDispatchHook(bb: Pick<BbPluginApi, 'experimental_hooks'>, current: () => DispatchSnapshot | null | 'reading-selection') {
   bb.experimental_hooks.on('message.dispatch', ctx => {
     let decision: Decision;
     try {
-      const s = current(), result = decide(ctx, s);
+      if (ctx.attempt === 'join-turn') return proceed;
+      const s = current();
+      // The first wake may be paced out by BB, even on a fresh install with no controller.
+      if (s === 'reading-selection') return {action: 'wait', reason: 'Downshift is reading settings', recheckAt: Date.now() + 1200};
+      const result = decide(ctx, s);
       decision = result.decision;
       if (result.drop) s?.drop(result.drop);
     } catch (error) {

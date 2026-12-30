@@ -109,7 +109,10 @@ activation; an independent quota display can be installed separately.
 ## How Downshift works on stock BB
 
 Downshift checks every new turn of the selected provider before BB sends it.
-Nothing changes in BB itself, and threads of other providers are left alone.
+At startup, new turns of all providers wait until Downshift reads the saved
+selection. Joining a running turn is unaffected. Downshift then asks BB to
+retry the queue immediately. Other providers can proceed even while the
+journal loads. BB may delay the retry to respect its queue pacing.
 
 - **First-turn hold.** While ON, the first turn of a thread that is not yet on
   the Downshift profile waits briefly: Downshift rewrites the queued message and

@@ -56,6 +56,7 @@ export class Reconciler {
   private readonly failures = new Map<string, number>();
   private readonly rewrittenIds = new Set<string>();
   private released = false;
+  private pendingWake?: Promise<void>;
 
   constructor(private readonly o: ReconcilerOptions) { this.clock = o.clock ?? realClock; }
 
@@ -269,7 +270,13 @@ export class Reconciler {
       const since = this.clock.now() - (this.lastEvent.get(threadId) ?? 0);
       if (since < pace) await this.clock.sleep(pace - since);
       if (this.released) return;
-      await this.o.bb.experimental_hooks.recheck('message.dispatch');
+      // One SDK call schedules a global walk. Batch only callers ready in this microtask,
+      // never a later request made after the walk was scheduled.
+      this.pendingWake ??= Promise.resolve().then(() => {
+        this.pendingWake = undefined;
+        if (!this.released) return this.o.bb.experimental_hooks.recheck('message.dispatch');
+      });
+      await this.pendingWake;
       this.noteEvent(threadId);
       if (once || !(await this.held(threadId)).length) return;
     }

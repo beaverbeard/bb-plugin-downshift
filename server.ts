@@ -25,9 +25,20 @@ export default async function plugin(bb:BbPluginApi){
  let latestQuota:QuotaSnapshot|null=null,quotaSignal:AbortSignal|null=null,disposed=false,reconfiguring=false,epoch=0,manualOffPending=0;
  let journalError:string|null=null;
  // One handler for the plugin's lifetime; it reads whichever controller is current (KTD2).
- if(!unsupported)registerDispatchHook(bb,()=>disposed?null:controller?.snapshot()??(configuration&&!journal?startingSnapshot(configuration,journalError):null));
- const parsed=configurationSchema.safeParse(await bb.storage.kv.get<unknown>(configurationKey));
- configuration=parsed.success?parsed.data:null;
+ let readingSelection=true,heldDuringRead=false;
+ if(!unsupported)registerDispatchHook(bb,()=>{
+  if(disposed)return null;
+  if(readingSelection){heldDuringRead=true;return 'reading-selection';}
+  return controller?.snapshot()??(configuration&&!journal?startingSnapshot(configuration,journalError):null);
+ });
+ try{
+  const parsed=configurationSchema.safeParse(await bb.storage.kv.get<unknown>(configurationKey));
+  configuration=parsed.success?parsed.data:null;
+ }finally{
+  readingSelection=false;
+  // Wake other providers before journal I/O. The due sweep backs up this best-effort wake.
+  if(heldDuringRead)void Promise.resolve().then(()=>bb.experimental_hooks.recheck('message.dispatch')).catch(()=>{});
+ }
  const loadJournal=async()=>{
   try{journal=await Journal.load(bb.storage.kv);journalError=null;return true;}
   catch(error){journalError=configurationError=`Downshift could not load its journal: ${error instanceof Error?error.message.slice(0,500):'unknown error'}`;return false;}

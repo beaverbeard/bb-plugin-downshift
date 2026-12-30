@@ -182,3 +182,20 @@ test('the start sweep drops first-turn records of threads deleted while the plug
  await r.sweep();
  assert.deepEqual(journal.threads().map(([id])=>id).sort(),['thr_1','thr_gone_pinned']);
 });
+
+test('500 simultaneously held threads share one global dispatch sweep',async()=>{
+ const f=fakeBb(),{r}=await setup(f,{enabled:false});
+ const rows=Array.from({length:500},(_,i)=>({...f.add('q'+i,main),threadId:'thr_'+i,waitingOn:{kind:'plugin' as const,pluginId}}));
+ const held=new Map(rows.map(row=>[row.threadId,row]));
+ f.bb.sdk.threads.queue.list=async()=>[...held.values()];
+ f.bb.sdk.threads.queuedMessages.list=async(...args: [{threadId:string}]|[])=>{
+  const row=held.get(args[0]!.threadId);
+  return row?[row]:[];
+ };
+ let scans=0;
+ f.bb.experimental_hooks.recheck=async()=>{scans++;held.clear();};
+ await r.sweep();await r.idle();
+ assert.equal(held.size,0);
+ assert.equal(scans,1);
+ r.release();
+});
