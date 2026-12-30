@@ -171,3 +171,40 @@ test('the server exports exactly the five existing RPC names',async()=>{
  const {rpcContract}=await import('../server');
  assert.deepEqual(Object.keys(rpcContract).sort(),['economy_catalog','economy_configuration','economy_configure','economy_set','economy_state']);
 });
+
+test('only new turns wait for selection, then only the selected provider waits for the journal',async()=>{
+ for(const initial of [config,null]){
+  let wakes=0;
+  const h=host(initial,{...stockApis(),experimental_hooks:{on:fn,recheck:async()=>{wakes++;}}});
+  let resume!:()=>void;
+  const gate=new Promise<void>(resolve=>{resume=resolve;});
+  const list=h.kv.list;h.kv.list=async prefix=>{await gate;return list(prefix);};
+  const ready=plugin(h.bb);
+  const dispatch=(providerId:string,attempt='start-turn')=>h.hookHandlers['message.dispatch']!({
+   thread:{id:'thr_1',providerId},attempt,requestedExecution:{providerId},queuedMessages:[],
+  });
+  const before=Date.now();
+  for(const provider of [config.providerId,'codex']){
+   const held=dispatch(provider);
+   assert.equal(held.action,'wait');
+   assert.ok(held.recheckAt>=before+1000 && held.recheckAt<=Date.now()+1500);
+   assert.equal(dispatch(provider,'join-turn').action,'proceed');
+  }
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(wakes,1);
+  assert.equal(dispatch('codex').action,'proceed');
+  assert.equal(dispatch(config.providerId).action,initial?'wait':'proceed');
+  resume();await ready;
+  assert.equal(dispatch(config.providerId).action,'proceed');
+  for(const dispose of h.cleanup)await dispose();
+ }
+});
+
+test('a rejected selection read cannot leave all providers held',async()=>{
+ const h=host();h.kv.get=async()=>{throw Error('read failed');};
+ const ready=plugin(h.bb);
+ const dispatch=()=>h.hookHandlers['message.dispatch']!({thread:{id:'thr_1',providerId:'codex'},attempt:'start-turn'});
+ assert.equal(dispatch().action,'wait');
+ await assert.rejects(ready,/read failed/);
+ assert.equal(dispatch().action,'proceed');
+});
